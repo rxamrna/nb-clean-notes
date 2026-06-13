@@ -1,0 +1,11 @@
+# Cleanup policy for notebook output stripping.
+extensions:
+  - .ipynb
+skip_dirs:
+  - .git
+  - .ipynb_checkpoints
+  - node_modules
+strip:
+  - outputs
+  - execution_count
+backup_suffix: .bak

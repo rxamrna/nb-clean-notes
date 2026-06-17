@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/cleanup.sh
+source "$ROOT_DIR/lib/cleanup.sh"
+
+main() {
+  local config="$ROOT_DIR/config/cleanup.yml"
+  local mode="dry-run"
+  local quiet=0
+  local target="."
+
+  while (($#)); do
+    case "$1" in
+      --config)
+        [[ $# -ge 2 ]] || die "missing value for --config"
+        config="$2"
+        shift 2
+        ;;
+      --write)
+        mode="write"
+        shift
+        ;;
+      --check)
+        mode="check"
+        shift
+        ;;
+      --quiet)
+        quiet=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --*)
+        die "unknown option: $1"
+        ;;
+      *)
+        target="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [[ -f "$config" ]] || die "config not found: $config"
+  require_python
+  target="$(resolve_target "$target")"
+
+  python3 - "$config" "$mode" "$quiet" "$target" <<'PY'
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+CONFIG_PATH, MODE, QUIET, TARGET = sys.argv[1], sys.argv[2], sys.argv[3] == "1", Path(sys.argv[4])
+
+
+def load_policy(path):
+    policy = {
+        "extensions": [".ipynb"],
+        "skip_dirs": [".git", ".ipynb_checkpoints", "node_modules"],
+        "strip": ["outputs", "execution_count"],
+        "backup_suffix": ".bak",
+    }
+    section = None
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith(":") and not line.startswith("- "):
+            section = line[:-1].strip()
+            if section not in policy:
+                policy[section] = []
+            continue
+        if line.startswith("- "):
+            value = line[2:].strip()
+            if section:
+                policy.setdefault(section, []).append(value)
+            continue
+        if ":" in line:
+            key, value = line.split(":", 1)
+            policy[key.strip()] = value.strip()
+    return policy
+
+
+def normalize_cell(cell, strip_fields):
+    changed = False
+    if not isinstance(cell, dict):
+        return changed
+    if "outputs" in strip_fields and cell.get("outputs"):
+        cell["outputs"] = []
+        changed = True
+    if "execution_count" in strip_fields and cell.get("execution_count") is not None:
+        cell["execution_count"] = None
+        changed = True
+    return changed
+
+
+def process_notebook(path, strip_fields, suffix, mode):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"skip {path}: {exc}", file=sys.stderr)
+        return False, False
+    changed = False
+    for cell in data.get("cells", []):
+        changed = normalize_cell(cell, strip_fields) or changed
+    if not changed:
+        return False, False
+    if mode in {"check", "dry-run"}:
+        return True, False
+    if suffix:
+        shutil.copy2(path, path.with_name(path.name + suffix))
+    path.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return True, True
+
+
+def iter_notebooks(root, extensions, skip_dirs):
+    skip = set(skip_dirs)
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name not in skip]
+        for name in files:
+            if any(name.endswith(ext) for ext in extensions):
+                yield Path(current) / name
+
+
+def main():
+    policy = load_policy(CONFIG_PATH)
+    extensions = policy.get("extensions", [".ipynb"])
+    if not isinstance(extensions, list):
+        extensions = [".ipynb"]
+    skip_dirs = policy.get("skip_dirs", [])
+    if not isinstance(skip_dirs, list):
+        skip_dirs = []
+    strip_fields = policy.get("strip", [])
+    if not isinstance(strip_fields, list):
+        strip_fields = []
+    suffix = str(policy.get("backup_suffix", ".bak"))
+    changed = 0
+    written = 0
+    for notebook in iter_notebooks(TARGET, extensions, skip_dirs):
+        needs_change, did_write = process_notebook(notebook, strip_fields, suffix, MODE)
+        if needs_change:
+            changed += 1
+            if not QUIET:
+                action = "wrote" if did_write else "would change"
+                print(f"{action} {notebook}")
+            if did_write:
+                written += 1
+    if MODE == "check" and changed:
+        return 1
+    if not QUIET:
+        print(f"scanned {TARGET}; changed {changed}; written {written}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+}
+
+main "$@"
